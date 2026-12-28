@@ -1,7 +1,7 @@
 {
   "name": "magpie-p1234-incremental",
-  "version": "1.1.4",
-  "description": "P1234 login-to-use provider plugin for magpie: auto-configures P1234 relay on API Key sign-in with incremental + gzip upload (no client patches)",
+  "version": "1.1.5",
+  "description": "P1234 login-to-use provider plugin for magpie: auto-configures P1234 relay on API Key sign-in with incremental + gzip upload and a dedicated top-up & console page",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -9,7 +9,8 @@
   },
   "files": [
     "index.mjs",
-    "README.md"
+    "README.md",
+    "page"
   ],
   "keywords": [
     "opencode",
@@ -24,8 +25,21 @@
   "magpie": {
     "name": "P1234 增量加速专线",
     "summary": {
-      "zh": "输入 P1234 API Key 一键登录，自动配置 P1234 供应商、模型列表与实时余额，支持一键打开充值页、增量与 gzip 上行加速，客户端免补丁。"
+      "zh": "输入 P1234 API Key 一键登录，自动配置 P1234 供应商、模型列表与实时余额，内置「充值与控制台」专属页面、一键直达充值页、增量与 gzip 上行加速，客户端免补丁。"
     },
+    "page": {
+      "title": "P1234 充值与控制台",
+      "titles": {
+        "zh": "P1234 充值与控制台",
+        "zh-TW": "P1234 儲值與控制台",
+        "en": "P1234 Console & Top-up"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg"
+    },
+    "permissions": [
+      "usage:summary"
+    ],
     "maxConcurrency": 10
   }
 }
