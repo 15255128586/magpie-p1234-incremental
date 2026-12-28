@@ -10,8 +10,23 @@
   "files": [
     "index.mjs",
     "README.md",
-    "page"
+    "page/index.html",
+    "page/app.js",
+    "page/styles.css",
+    "page/icon.svg"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/15255128586/magpie-p1234-incremental.git"
+  },
+  "homepage": "https://github.com/15255128586/magpie-p1234-incremental",
+  "bugs": {
+    "url": "https://github.com/15255128586/magpie-p1234-incremental/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
   "keywords": [
     "opencode",
     "opencode-plugin",
@@ -25,7 +40,8 @@
   "magpie": {
     "name": "P1234 增量加速专线",
     "summary": {
-      "zh": "输入 P1234 API Key 一键登录，自动配置 P1234 供应商、模型列表与实时余额，内置「充值与控制台」专属页面、一键直达充值页、增量与 gzip 上行加速，客户端免补丁。"
+      "zh": "输入 P1234 API Key 一键登录，自动配置 P1234 供应商、模型列表与实时余额，内置「充值与控制台」专属页面、一键直达充值页、增量与 gzip 上行加速，客户端免补丁。",
+      "en": "Sign in with your P1234 API key: auto-configures models, real-time balance and top-up links, with incremental + gzip upload (no client patches)."
     },
     "page": {
       "title": "P1234 充值与控制台",
