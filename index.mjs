@@ -1,4 +1,4 @@
-// P1234 增量加速供应商插件（登录即用版，基于 magpie / OpenCode 标准 provider plugin 接口）
+// P1234 增量加速供应商插件 v1.1.3（登录即用版，基于 magpie / OpenCode 标准 provider plugin 接口）
 //
 // 客户体验：
 //   1. 在 magpie「插件 → 发现 / 底部输入框」安装本插件（输入 github:15255128586/magpie-p1234-incremental）；
