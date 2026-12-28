@@ -1,6 +1,6 @@
 {
   "name": "magpie-p1234-incremental",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "description": "P1234 login-to-use provider plugin for magpie: auto-configures P1234 relay on API Key sign-in with incremental + gzip upload (no client patches)",
   "type": "module",
   "main": "./index.mjs",
@@ -22,9 +22,9 @@
   ],
   "license": "MIT",
   "magpie": {
-    "name": "P1234 加速专线（增量）",
+    "name": "P1234 增量加速专线",
     "summary": {
-      "zh": "输入 P1234 API Key 一键登录，自动配置 P1234 供应商与模型列表，支持增量与 gzip 上行加速，客户端免补丁。"
+      "zh": "输入 P1234 API Key 一键登录，自动配置 P1234 供应商、模型列表与实时余额，支持一键打开充值页、增量与 gzip 上行加速，客户端免补丁。"
     },
     "maxConcurrency": 10
   }

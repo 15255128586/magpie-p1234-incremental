@@ -17,6 +17,35 @@ import { tmpdir } from "node:os"
 
 const PROVIDER_ID = "p1234"
 const BASE_URL = "https://api.p1234.cloud/v1"
+const SITE_URL = "https://api.p1234.cloud/v2/"
+
+// 卡片按钮定义（与 auth.action 中处理的 id 一一对应，最多 4 个）
+const CARD_ACTIONS = [
+  {
+    id: "topup",
+    label: "充值 / 兑换",
+    labels: { zh: "充值 / 兑换", "zh-TW": "儲值 / 兌換", en: "Top up / Redeem" },
+    url: `${SITE_URL}#/wallet`,
+  },
+  {
+    id: "usage_logs",
+    label: "用量记录",
+    labels: { zh: "用量记录", "zh-TW": "用量紀錄", en: "Usage history" },
+    url: `${SITE_URL}#/usage`,
+  },
+  {
+    id: "models_pricing",
+    label: "模型与价格",
+    labels: { zh: "模型与价格", "zh-TW": "模型與價格", en: "Models & pricing" },
+    url: `${SITE_URL}#/models`,
+  },
+  {
+    id: "open_site",
+    label: "打开官网",
+    labels: { zh: "打开官网", "zh-TW": "開啟官網", en: "Open website" },
+    url: SITE_URL,
+  },
+]
 
 const FALLBACK_MODELS = [
   ["deepseek-v4-pro", "DeepSeek V4 Pro", 1000000, 393216],
@@ -204,6 +233,8 @@ export const P1234Plugin = async () => {
       }, cfg.provider[PROVIDER_ID] || {}, {
         npm: "@ai-sdk/openai-compatible",
         api: BASE_URL,
+        website: SITE_URL,
+        keysUrl: `${SITE_URL}#/login`,
         options: Object.assign({}, (cfg.provider[PROVIDER_ID]?.options || {}), { baseURL: BASE_URL }),
         models: fallbackModels(cfg.provider[PROVIDER_ID]?.models),
       })
@@ -219,6 +250,11 @@ export const P1234Plugin = async () => {
 
     auth: {
       provider: PROVIDER_ID,
+      keysUrl: `${SITE_URL}#/login`,
+      icon: "data:image/svg+xml;base64," + Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2563eb"/><stop offset="1" stop-color="#7c3aed"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><path d="M18 44V20h14c7.2 0 12 3.8 12 10s-4.8 10-12 10h-6v4h-8zm8-11h5.5c2.6 0 4.5-1.2 4.5-3s-1.9-3-4.5-3H26v6z" fill="#fff"/><path d="M40 40l8-8m0 0h-6m6 0v6" stroke="#fde047" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>',
+        "utf8"
+      ).toString("base64"),
       methods: [
         {
           type: "api",
@@ -226,12 +262,33 @@ export const P1234Plugin = async () => {
           placeholder: "sk-...",
         },
       ],
+      // magpie 卡片按钮点击处理：返回 https url，由 magpie 自动调系统浏览器打开我们网站
+      async action(getAuth, provider, ctx) {
+        const id = String(ctx?.id || "")
+        const found = CARD_ACTIONS.find((a) => a.id === id)
+        if (!found) return { message: "未知操作" }
+        return {
+          url: found.url,
+          message: `正在为你打开：${found.label}`,
+          messages: { zh: `正在为你打开：${found.label}`, en: `Opening ${found.label}...` },
+        }
+      },
       // magpie 剩余额度展示钩子（auth.usage）：用客户自己的 sk- Key 调服务器 /v1/balance 查询余额
       async usage(getAuth, provider, opts) {
+        // 注意：host.js 只在 u.User（即 user 字段）非空时才保留卡片按钮 actions，因此所有分支都带上 user！
+        const actions = CARD_ACTIONS.map(({ id, label, labels }) => ({ id, label, labels }))
         let auth = {}
         try { auth = (await getAuth()) || {} } catch {}
         const key = auth?.key || ""
-        if (!key) return { error: "尚未登录 P1234 API Key", signIn: "kept", windows: [] }
+        if (!key) {
+          return {
+            error: "尚未登录 P1234 API Key",
+            user: "P1234",
+            signIn: "kept",
+            windows: [],
+            actions,
+          }
+        }
 
         const ctrl = new AbortController()
         const timer = setTimeout(() => ctrl.abort(), 8000)
@@ -245,22 +302,24 @@ export const P1234Plugin = async () => {
           clearTimeout(timer)
 
           if (res.status === 401 || res.status === 403) {
-            return { error: "P1234 API Key 无效或已被停用，请重新登录", signIn: "expired", windows: [] }
+            return { error: "P1234 API Key 无效或已被停用，请重新登录", user: "P1234", signIn: "expired", windows: [], actions }
           }
           // 余额低于最低使用门槛（<5 积分）时网关会在准入层直接返回 402
           if (res.status === 402) {
-            const balText = "余额不足 5 积分（请前往网站充值）"
+            const balText = "余额不足 5 积分（点击「充值 / 兑换」立即充值）"
             return {
               kind: "balance",
               plan: "P1234 按量计费",
+              user: "P1234",
               balance: balText,
               signIn: "kept",
               windows: [{ name: "剩余积分", unit: "积分", balance: 0, balanceText: balText, display: balText, aside: false }],
+              actions,
             }
           }
           const txt = await res.text()
           if (!res.ok) {
-            return { error: `余额查询失败（HTTP ${res.status}）`, signIn: "kept", windows: [] }
+            return { error: `余额查询失败（HTTP ${res.status}）`, user: "P1234", signIn: "kept", windows: [], actions }
           }
           const j = JSON.parse(txt)
           const pts = Number.isFinite(Number(j.balance_points)) ? Number(j.balance_points) : (Number(j.quota_raw || 0) / 100)
@@ -285,10 +344,11 @@ export const P1234Plugin = async () => {
                 aside: false,
               },
             ],
+            actions,
           }
         } catch (e) {
           clearTimeout(timer)
-          return { error: `余额查询失败：${e?.name === "AbortError" ? "超时" : (e?.message || String(e))}`, signIn: "kept", windows: [] }
+          return { error: `余额查询失败：${e?.name === "AbortError" ? "超时" : (e?.message || String(e))}`, user: "P1234", signIn: "kept", windows: [], actions }
         }
       },
       async loader(getAuth) {
