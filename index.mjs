@@ -226,6 +226,71 @@ export const P1234Plugin = async () => {
           placeholder: "sk-...",
         },
       ],
+      // magpie 剩余额度展示钩子（auth.usage）：用客户自己的 sk- Key 调服务器 /v1/balance 查询余额
+      async usage(getAuth, provider, opts) {
+        let auth = {}
+        try { auth = (await getAuth()) || {} } catch {}
+        const key = auth?.key || ""
+        if (!key) return { error: "尚未登录 P1234 API Key", signIn: "kept", windows: [] }
+
+        const ctrl = new AbortController()
+        const timer = setTimeout(() => ctrl.abort(), 8000)
+        try {
+          const res = await fetch(`${BASE_URL}/balance`, {
+            method: "GET",
+            headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+            signal: opts?.signal || ctrl.signal,
+            redirect: "error",
+          })
+          clearTimeout(timer)
+
+          if (res.status === 401 || res.status === 403) {
+            return { error: "P1234 API Key 无效或已被停用，请重新登录", signIn: "expired", windows: [] }
+          }
+          // 余额低于最低使用门槛（<5 积分）时网关会在准入层直接返回 402
+          if (res.status === 402) {
+            const balText = "余额不足 5 积分（请前往网站充值）"
+            return {
+              kind: "balance",
+              plan: "P1234 按量计费",
+              balance: balText,
+              signIn: "kept",
+              windows: [{ name: "剩余积分", unit: "积分", balance: 0, balanceText: balText, display: balText, aside: false }],
+            }
+          }
+          const txt = await res.text()
+          if (!res.ok) {
+            return { error: `余额查询失败（HTTP ${res.status}）`, signIn: "kept", windows: [] }
+          }
+          const j = JSON.parse(txt)
+          const pts = Number.isFinite(Number(j.balance_points)) ? Number(j.balance_points) : (Number(j.quota_raw || 0) / 100)
+          const yuan = Number.isFinite(Number(j.balance_yuan)) ? Number(j.balance_yuan) : (Number(j.quota_raw || 0) / 30000)
+          const ptsStr = pts.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+          const balText = `${ptsStr} 积分（约 ¥${yuan.toFixed(2)}）`
+          const planLabel = j.billing_stopped ? "P1234 按量计费 · 已停用" : "P1234 按量计费"
+
+          return {
+            kind: "balance",
+            plan: planLabel,
+            user: j.username ? `${j.username}` : "P1234",
+            balance: balText,
+            signIn: "kept",
+            windows: [
+              {
+                name: "可用余额",
+                unit: "积分",
+                balance: Math.max(0, pts),
+                balanceText: balText,
+                display: balText,
+                aside: false,
+              },
+            ],
+          }
+        } catch (e) {
+          clearTimeout(timer)
+          return { error: `余额查询失败：${e?.name === "AbortError" ? "超时" : (e?.message || String(e))}`, signIn: "kept", windows: [] }
+        }
+      },
       async loader(getAuth) {
         const auth = await getAuth()
         const key = auth?.key || ""
