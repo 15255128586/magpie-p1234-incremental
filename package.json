@@ -1,0 +1,24 @@
+{
+  "name": "magpie-p1234-incremental",
+  "version": "1.0.0",
+  "description": "P1234 incremental block-slim upload for magpie as a gateway hook (saves 95%+ upstream bandwidth without client patches)",
+  "main": "p1234-incremental.hooks.mjs",
+  "files": [
+    "p1234-incremental.hooks.mjs",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-hook",
+    "p1234",
+    "incremental"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "hooks": "./p1234-incremental.hooks.mjs",
+    "options": {
+      "providerIds": "p1234"
+    }
+  }
+}
