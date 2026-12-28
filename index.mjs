@@ -11,7 +11,7 @@
 
 import { createHash } from "node:crypto"
 import { gzipSync } from "node:zlib"
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from "node:fs"
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync } from "node:fs"
 import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
 import { tmpdir, homedir } from "node:os"
@@ -170,7 +170,20 @@ function readConfirmed(sessionKey) {
   } catch { return null }
 }
 function writeConfirmed(sessionKey, hashSet) {
-  try { writeFileSync(sessionCacheFile(sessionKey), JSON.stringify(Array.from(hashSet)), "utf8") } catch {}
+  try {
+    // 并集合并写：magpie 可能有多个插件宿主实例并发跑同一个会话，直接覆盖会让较早发起的慢请求
+    // 把另一个请求刚确认的哈希抹掉（导致下一轮多发正文甚至本地 confirmed 错乱）。
+    const prev = readConfirmed(sessionKey)
+    const merged = prev ? new Set(prev) : new Set()
+    for (const h of hashSet) merged.add(h)
+    writeFileSync(sessionCacheFile(sessionKey), JSON.stringify(Array.from(merged)), "utf8")
+  } catch {}
+}
+function clearConfirmed(sessionKey) {
+  try {
+    const p = sessionCacheFile(sessionKey)
+    if (existsSync(p)) unlinkSync(p)
+  } catch {}
 }
 
 async function readBodyString(input, init) {
@@ -442,7 +455,8 @@ export const P1234Plugin = async () => {
             let wirePayload = rawBody
             let sessionKey = ""
             let usedDeltaHashes = null
-            let isFirstFull = false
+            let wireSessionID = ""
+            let plainCacheKey = ""
 
             if (obj && Array.isArray(obj.messages) && obj.messages.length > 0 && !obj.messages_blocks) {
               // 会话键：优先显式 conversation_id / metadata.conversation_id，否则按首条 user 文本稳定哈希
@@ -450,37 +464,36 @@ export const P1234Plugin = async () => {
                 (obj.metadata && (obj.metadata.conversation_id || obj.metadata.session_id)) || ""
               const firstUser = obj.messages.find((m) => m && m.role === "user")
               const userTxt = firstUser ? (typeof firstUser.content === "string" ? firstUser.content : canonicalJSON(firstUser.content)) : ""
-              sessionKey = explicitSid ? `s:${shortHash(explicitSid)}` : `u:${shortHash(userTxt.slice(0, 4000))}`
+              plainCacheKey = explicitSid ? `s:${shortHash(explicitSid)}` : `u:${shortHash(userTxt.slice(0, 4000))}`
+              sessionKey = plainCacheKey
+              // v1.1.7：显式写入顶层 session_id（wire 专属命名空间），保证首轮全量 wire、后续增量 wire、
+              // 以及 409 补块 wire 在服务端全部落到同一个会话缓存桶（tenant|wireSessionID），
+              // 绝不退化为按 model 哈希的公共桶（公共桶会被同模型多个会话互相覆盖导致反复 409）。
+              wireSessionID = "wbpl-" + shortHash("p1234:" + plainCacheKey)
 
               const { hashes, allBlocks } = encodeBlocks(obj.messages)
               const confirmed = readConfirmed(sessionKey) // Set<string> | null
 
-              if (!confirmed) {
-                // 首轮：发送全部块正文建立服务器块缓存（messages_blocks 同步写入 L1 缓存）
+              const buildWireDoc = (blocksMap) => {
                 const doc = {}
                 for (const k of Object.keys(obj)) {
-                  if (k !== "messages" && k !== "messages_blocks" && k !== "wb_delta_hashes") doc[k] = obj[k]
+                  if (k !== "messages" && k !== "session_id" && k !== "messages_blocks" && k !== "wb_delta_hashes") doc[k] = obj[k]
                 }
-                doc.messages = []
-                doc.messages_blocks = { hashes: hashes, blocks: allBlocks }
-                wirePayload = JSON.stringify(doc)
-                isFirstFull = true
+                doc.session_id = wireSessionID
+                doc.messages_blocks = { hashes: hashes, blocks: blocksMap }
+                return JSON.stringify(doc)
+              }
+
+              if (!confirmed) {
+                // 首轮：发送全部块正文建立服务器块缓存
+                wirePayload = buildWireDoc(allBlocks)
               } else {
-                // 后续轮：使用服务器原生 messages_blocks 按哈希寻址！
-                // hashes 放全部块的哈希顺序清单（服务端按此顺序从 L1/L2 缓存取块拼装），
-                // blocks 只放【本次尚未发送过的块正文】（比如 Codex 头部变化的 system、以及最新追加的对话/工具消息），
-                // 完全不受「前缀必须连续一致」的限制！
+                // 后续轮：hashes 放全部块的哈希顺序清单，blocks 只放尚未确认过的块正文
                 const tailBlocks = {}
                 for (const h of hashes) {
                   if (!confirmed.has(h) && allBlocks[h] !== undefined) tailBlocks[h] = allBlocks[h]
                 }
-                const doc = {}
-                for (const k of Object.keys(obj)) {
-                  if (k !== "messages" && k !== "messages_blocks" && k !== "wb_delta_hashes") doc[k] = obj[k]
-                }
-                doc.messages = []
-                doc.messages_blocks = { hashes: hashes, blocks: tailBlocks }
-                wirePayload = JSON.stringify(doc)
+                wirePayload = buildWireDoc(tailBlocks)
               }
               usedDeltaHashes = hashes.slice()
             }
@@ -506,16 +519,30 @@ export const P1234Plugin = async () => {
 
             let res = await doSend(gz)
 
-            // 若服务器恰好因缓存过期返回 409 blocks_missing，本地存有完整 obj.messages，立即用全量重发一次自动自愈！
-            if (res.status === 409 && obj) {
+            // 若服务器因缓存过期/重启丢失块返回 409 blocks_missing，立即用「同一 session_id + 全部块正文」
+            // 的完整 messages_blocks 重发一次自愈（写进与增量完全相同的会话桶，下一轮立即 100% 命中）。
+            // 若连全量块重发都未成功（非 2xx），清空本地 confirmed 缓存，确保下一轮无条件发全量块重新建缓存。
+            if (res.status === 409 && obj && wireSessionID) {
               try { await res.arrayBuffer() } catch {}
-              const fullPlain = JSON.stringify(obj)
-              let fullGz = gzipSync(Buffer.from(fullPlain, "utf8"), { level: 6 })
-              fullGz = Buffer.concat([fullGz.subarray(0, 9), Buffer.from([0x03]), fullGz.subarray(10)])
-              res = await doSend(fullGz)
-              // 全量重发后服务器必然拥有全部块
-              const { hashes } = encodeBlocks(obj.messages)
-              usedDeltaHashes = hashes
+              const { hashes: allH, allBlocks: allB } = encodeBlocks(obj.messages)
+              const retryDoc = {}
+              for (const k of Object.keys(obj)) {
+                if (k !== "messages" && k !== "session_id" && k !== "messages_blocks" && k !== "wb_delta_hashes") retryDoc[k] = obj[k]
+              }
+              retryDoc.session_id = wireSessionID
+              retryDoc.messages_blocks = { hashes: allH, blocks: allB }
+              let retryGz = gzipSync(Buffer.from(JSON.stringify(retryDoc), "utf8"), { level: 6 })
+              retryGz = Buffer.concat([retryGz.subarray(0, 9), Buffer.from([0x03]), retryGz.subarray(10)])
+              res = await doSend(retryGz)
+              if (res.status >= 200 && res.status < 300) {
+                usedDeltaHashes = allH
+              } else {
+                usedDeltaHashes = null
+                if (sessionKey) clearConfirmed(sessionKey)
+              }
+            } else if (res.status === 409 && sessionKey) {
+              // 非块格式请求仍 409：清掉可能陈旧的本地确认状态，下轮全量重建
+              clearConfirmed(sessionKey)
             }
 
             // 更新本地已确认缓存：仅在成功响应（2xx）时更新
