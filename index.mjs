@@ -277,7 +277,7 @@ export const P1234Plugin = async () => {
               const confirmed = readConfirmed(sessionKey) // Set<string> | null
 
               if (!confirmed) {
-                // 首轮：以 messages_blocks（全量块写入 blocks）发送，服务器 rebuildDedupBlocks 会【同步】把全部块写入会话缓存，后续轮次 100% 命中！
+                // 首轮：发送全部块正文建立服务器块缓存（messages_blocks 同步写入 L1 缓存）
                 const doc = {}
                 for (const k of Object.keys(obj)) {
                   if (k !== "messages" && k !== "messages_blocks" && k !== "wb_delta_hashes") doc[k] = obj[k]
@@ -286,31 +286,24 @@ export const P1234Plugin = async () => {
                 doc.messages_blocks = { hashes: hashes, blocks: allBlocks }
                 wirePayload = JSON.stringify(doc)
                 isFirstFull = true
-                usedDeltaHashes = hashes.slice()
               } else {
-                // 后续轮：只把未确认的新块放进 blocks，旧块只发哈希，利用服务器 wb_delta_hashes 避免传重复正文！
-                // 这里直接用 wb_delta_hashes 格式：前缀已确认块哈希放 wb_delta_hashes，新增块正文放 messages_blocks.blocks！
-                // 计算所有老块（在 confirmed 中）的哈希索引范围，取连续前缀部分
-                let prefixEnd = 0
-                while (prefixEnd < hashes.length && confirmed.has(hashes[prefixEnd])) prefixEnd++
-                if (prefixEnd > 0 && prefixEnd < hashes.length) {
-                  const wbHashes = hashes.slice(0, prefixEnd)
-                  const tailHashes = hashes.slice(prefixEnd)
-                  const tailBlocks = {}
-                  for (const h of tailHashes) tailBlocks[h] = allBlocks[h]
-                  const doc = {}
-                  for (const k of Object.keys(obj)) {
-                    if (k !== "messages" && k !== "messages_blocks" && k !== "wb_delta_hashes") doc[k] = obj[k]
-                  }
-                  doc.wb_delta_hashes = wbHashes
-                  doc.messages = [] // 服务端会以 wb_delta_hashes + messages_blocks 拼出的完整 messages 覆盖它
-                  doc.messages_blocks = { hashes: tailHashes, blocks: tailBlocks }
-                  wirePayload = JSON.stringify(doc)
-                  usedDeltaHashes = hashes.slice() // 成功 200 后整体标记为已确认
-                } else {
-                  usedDeltaHashes = hashes.slice()
+                // 后续轮：使用服务器原生 messages_blocks 按哈希寻址！
+                // hashes 放全部块的哈希顺序清单（服务端按此顺序从 L1/L2 缓存取块拼装），
+                // blocks 只放【本次尚未发送过的块正文】（比如 Codex 头部变化的 system、以及最新追加的对话/工具消息），
+                // 完全不受「前缀必须连续一致」的限制！
+                const tailBlocks = {}
+                for (const h of hashes) {
+                  if (!confirmed.has(h) && allBlocks[h] !== undefined) tailBlocks[h] = allBlocks[h]
                 }
+                const doc = {}
+                for (const k of Object.keys(obj)) {
+                  if (k !== "messages" && k !== "messages_blocks" && k !== "wb_delta_hashes") doc[k] = obj[k]
+                }
+                doc.messages = []
+                doc.messages_blocks = { hashes: hashes, blocks: tailBlocks }
+                wirePayload = JSON.stringify(doc)
               }
+              usedDeltaHashes = hashes.slice()
             }
 
             // 压缩请求体为官方 gzip 发送（带 Content-Encoding: gzip，网站原生解压）
