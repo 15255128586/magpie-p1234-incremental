@@ -1,42 +1,48 @@
-# magpie-p1234-incremental — P1234 增量加速插件
+# P1234 加速专线（增量 + gzip）— magpie 登录即用插件
 
-让 DSH、Codex、Claude Code、WorkBuddy 等任意客户端**不用打任何补丁**，通过 magpie 连接 P1234 中转站时**只上传增量**（公网上行流量节省 95%+，弱网体验大幅提升）。
+让 DSH、Codex、Claude Code、WorkBuddy 等任意客户端在**不打任何补丁**的情况下，通过 magpie 享受「只传增量 + gzip 压缩」连接 P1234 中转站（公网上行流量节省 95%+，弱网环境体验更好）。
 
-## 安装（在 magpie 界面一键安装）
+## 一、安装（在 magpie 界面一键安装）
 
-打开 **magpie → 插件 → 发现**：
-1. 在顶部搜索框输入 `magpie-p1234-incremental`，点「安装」；
-2. 或者在底部「已有想装的？」输入框中直接粘贴包名 `magpie-p1234-incremental`，点击右侧「安装」按钮。
+打开 **magpie → 插件**，在底部「已有想装的？」输入框中粘贴下面这行，点击右侧「安装」按钮：
 
-安装后插件列表会显示 `magpie-p1234-incremental` 为开启状态（`gateway hook onRequest`）。
-
-## 配置你的 P1234 渠道
-
-本插件默认只对 **provider id 为 `p1234`** 的渠道生效（不影响你 magpie 里的其它供应商）。
-
-在 magpie 中添加一个自定义 OpenAI 渠道（或通过命令行）：
-
-- **渠道名称 / ID**：`p1234`
-- **Base URL**：`https://api.p1234.cloud/v1`
-- **API Key**：你的 P1234 `sk-` 客户密钥
-
-命令行快速添加：
-```bash
-magpie provider add p1234 url="https://api.p1234.cloud/v1" key="sk-你的客户密钥" models="deepseek-v4-pro,deepseek-v4.1-flash,glm-5.2,glm-5.3,glm-5.3-flash,glm-5.4,hy4flash,hy4std,kimi-k2.8-preview,kimi-k3-1,kimi-k3.1-pro,kimi-k3.2-flash,mimo-v2.6-pro,minimax-m3.1-flash,minimax-m4,minimax-m4-highspeed,qwen4-max,space-bunny,step-5-preview"
+```
+github:15255128586/magpie-p1234-incremental
 ```
 
-如果你的渠道 ID 不是 `p1234`，可在终端执行以下命令指定（把 `你的渠道ID` 换成实际名字）：
-```bash
-magpie plugin options magpie-p1234-incremental "{\"providerIds\":\"你的渠道ID\"}"
-```
+安装完成后，列表里会显示 `P1234 加速专线（增量）`（已开启状态）。
 
-## 客户端连接方式
+## 二、登录（点一下登录，自动配好我们网站，无需填 URL）
 
-在 DSH / Codex / Claude Code / WorkBuddy 等客户端里把 API 指向**本机 magpie**：
-- **Base URL**：`http://127.0.0.1:3425/v1`
-- **API Key**：magpie 的 gateway key（在 `~/.config/magpie/settings.json` 的 `lanKey` 字段，或 magpie 网关页面查看）
-- **模型名称**：选择 `p1234/` 开头的模型（例如 `p1234/deepseek-v4.1-flash`、`p1234/glm-5.4`）。
+1. 安装完成后，在 magpie 左侧点击 **「插件」**，在列表中找到 **「P1234 加速专线（增量）」**（也可以在左侧 **「供应商」** 页面找到它）；
+2. 点击它旁边的 **「登录」** 按钮，输入你的 **P1234 `sk-` 客户密钥**（以 `sk-` 开头），确认登录；
+3. **登录成功即全部完成**：
+   - 接口地址 `https://api.p1234.cloud/v1` 已由插件自动内置配置，无需你填写；
+   - 模型列表会**自动从网站拉取最新可用模型**（目前 19 个：`deepseek-v4.1-flash`、`glm-5.4`、`minimax-m4`、`kimi-k3.2-flash`、`qwen4-max` 等）。
 
-## 卸载
+> 本插件默认只对 `p1234` 这个渠道生效，不会影响你 magpie 里原有的其它渠道（如你自己的 WorkBuddy、Trae 等）。
 
-在 magpie 插件列表里找到 `magpie-p1234-incremental`，点击「移除」即可。
+## 三、客户端怎么连？
+
+在你的客户端（DSH / Codex / Claude Code / WorkBuddy 等任意 OpenAI 兼容客户端）里填写：
+
+- **Base URL**：`http://127.0.0.1:3425/v1`（本机 magpie 网关地址）
+- **API Key**：magpie 的 gateway key（在 magpie「网关」页面复制，或在 `~/.config/magpie/settings.json` 的 `lanKey` 字段查看）
+- **模型名称**：选择 `p1234/` 开头的模型，例如：
+  - `p1234/deepseek-v4.1-flash`
+  - `p1234/glm-5.3-flash`
+  - `p1234/glm-5.4`
+  - `p1234/minimax-m4`
+
+**客户端不需要打任何补丁！**
+
+## 四、更新与卸载
+
+- **更新**：我们在 GitHub 仓库更新版本后，你可以在 magpie 插件列表里点击「更新」按钮一键升级（如果开启了自动更新，magpie 也会自动拉取新版）。
+- **卸载**：在 magpie 插件列表里找到「P1234 加速专线（增量）」点击「移除」即可。
+
+## 五、工作原理（供参考）
+
+- 登录后插件内置了请求转发链路：在本地记录已发送到服务器的「历史块哈希」，每轮请求只把「尚未发送的新增消息块 + 前缀哈希清单（`wb_delta_hashes`）」打包，并用与官方一致的 `zlib.gzipSync`（级别 6）压缩后贴上 `Content-Encoding: gzip` 发往网站；
+- 网站解 gzip 后从本地块缓存（内存 + 磁盘 72 小时持久）拼回完整全量 `messages`，正常鉴权、选号、计费，并以 WorkBuddy 官方 gzip 格式发往腾讯上游；
+- 若服务器缓存过期缺块，插件会在本地自动补传全量重试，客户端无感知。

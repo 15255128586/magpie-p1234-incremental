@@ -1,24 +1,31 @@
 {
   "name": "magpie-p1234-incremental",
-  "version": "1.0.0",
-  "description": "P1234 incremental block-slim upload for magpie as a gateway hook (saves 95%+ upstream bandwidth without client patches)",
-  "main": "p1234-incremental.hooks.mjs",
+  "version": "1.1.0",
+  "description": "P1234 login-to-use provider plugin for magpie: auto-configures P1234 relay on API Key sign-in with incremental + gzip upload (no client patches)",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
   "files": [
-    "p1234-incremental.hooks.mjs",
+    "index.mjs",
     "README.md"
   ],
   "keywords": [
+    "opencode",
+    "opencode-plugin",
     "magpie",
     "magpie-plugin",
-    "magpie-hook",
     "p1234",
-    "incremental"
+    "incremental",
+    "gzip"
   ],
   "license": "MIT",
   "magpie": {
-    "hooks": "./p1234-incremental.hooks.mjs",
-    "options": {
-      "providerIds": "p1234"
-    }
+    "name": "P1234 加速专线（增量）",
+    "summary": {
+      "zh": "输入 P1234 API Key 一键登录，自动配置 P1234 供应商与模型列表，支持增量与 gzip 上行加速，客户端免补丁。"
+    },
+    "maxConcurrency": 10
   }
 }
