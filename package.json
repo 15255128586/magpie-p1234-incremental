@@ -1,6 +1,6 @@
 {
   "name": "magpie-p1234-incremental",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "description": "P1234 login-to-use provider plugin for magpie: auto-configures P1234 relay on API Key sign-in with incremental + gzip upload and a dedicated top-up & console page",
   "type": "module",
   "main": "./index.mjs",

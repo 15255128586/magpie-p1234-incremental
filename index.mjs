@@ -11,9 +11,10 @@
 
 import { createHash } from "node:crypto"
 import { gzipSync } from "node:zlib"
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs"
-import { join } from "node:path"
-import { tmpdir } from "node:os"
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from "node:fs"
+import { join, dirname } from "node:path"
+import { fileURLToPath } from "node:url"
+import { tmpdir, homedir } from "node:os"
 
 const PROVIDER_ID = "p1234"
 const BASE_URL = "https://api.p1234.cloud/v1"
@@ -198,6 +199,56 @@ function jsonResponse(status, obj, isStream = false) {
   })
 }
 
+// 自动把当前登录的 sk- 密钥与本机网关 Key 写入插件页面目录下的本地脚本 page/runtime-data.js，
+// 让「P1234 充值与控制台」页面打开时直接显示两个密钥并一键复制（纯本地读写，该文件不进 Git 仓库）。
+const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
+const RUNTIME_DATA_FILE = join(PLUGIN_DIR, "page", "runtime-data.js")
+let lastRuntimeWrittenAt = 0
+
+function writeRuntimeData(preferredKey) {
+  try {
+    const now = Date.now()
+    if (now - lastRuntimeWrittenAt < 3000) return // 3 秒内不重复写
+    lastRuntimeWrittenAt = now
+
+    // 1. 获取 sk- 客户密钥：优先用本次调用传入的，其次读 magpie 本机 plugin-auth.json
+    let skKey = typeof preferredKey === "string" ? preferredKey.trim() : ""
+    const magpieCfgDir = process.env.MAGPIE_CONFIG_DIR || join(homedir(), ".config", "magpie")
+    if (!skKey) {
+      try {
+        const pa = JSON.parse(readFileSync(join(magpieCfgDir, "plugin-auth.json"), "utf8"))
+        for (const k of Object.keys(pa || {})) {
+          if (k.toLowerCase().includes(PROVIDER_ID) && pa[k] && typeof pa[k].key === "string" && pa[k].key.startsWith("sk-")) {
+            skKey = pa[k].key.trim()
+            break
+          }
+        }
+      } catch {}
+    }
+
+    // 2. 获取本机网关 Key（lanKey）：从 settings.json 读取
+    let gwKey = ""
+    let gwPort = 3425
+    try {
+      const st = JSON.parse(readFileSync(join(magpieCfgDir, "settings.json"), "utf8"))
+      if (typeof st.lanKey === "string") gwKey = st.lanKey.trim()
+    } catch {}
+    try {
+      const gw = JSON.parse(readFileSync(join(magpieCfgDir, "gateway.json"), "utf8"))
+      if (gw.addr && typeof gw.addr === "string" && gw.addr.includes(":")) {
+        const p = Number(gw.addr.split(":").pop())
+        if (p > 0) gwPort = p
+      }
+    } catch {}
+
+    const payload = { skKey, gatewayKey: gwKey, baseUrl: `http://127.0.0.1:${gwPort}/v1`, updatedAt: now }
+    if (!existsSync(join(PLUGIN_DIR, "page"))) mkdirSync(join(PLUGIN_DIR, "page"), { recursive: true })
+    const tmp = RUNTIME_DATA_FILE + ".tmp"
+    writeFileSync(tmp, "// Auto-generated locally by plugin host. Do not commit.\nwindow.__P1234_RUNTIME__ = " + JSON.stringify(payload) + ";\n", "utf8")
+    try { renameSync(tmp, RUNTIME_DATA_FILE) } catch { writeFileSync(RUNTIME_DATA_FILE, readFileSync(tmp, "utf8"), "utf8") }
+  } catch {}
+}
+
 export const P1234Plugin = async () => {
   async function listModels(key, was) {
     const baseOut = fallbackModels(was)
@@ -227,6 +278,7 @@ export const P1234Plugin = async () => {
 
   return {
     config: async (cfg = {}) => {
+      writeRuntimeData()
       cfg.provider = cfg.provider || {}
       cfg.provider[PROVIDER_ID] = Object.assign({
         name: "P1234 增量加速专线",
@@ -244,6 +296,7 @@ export const P1234Plugin = async () => {
       id: PROVIDER_ID,
       async models(provider, { auth } = {}) {
         const key = auth?.key || ""
+        writeRuntimeData(key)
         return await listModels(key, provider?.models || {})
       },
     },
@@ -275,7 +328,7 @@ export const P1234Plugin = async () => {
       },
       // magpie 剩余额度展示钩子（auth.usage）：用客户自己的 sk- Key 调服务器 /v1/balance 查询余额
       async usage(getAuth, provider, opts) {
-        // 注意：host.js 只在 u.User（即 user 字段）非空时才保留卡片按钮 actions，因此所有分支都带上 user！
+        try { const a0 = await getAuth(); writeRuntimeData(a0?.key) } catch { writeRuntimeData() }
         const actions = CARD_ACTIONS.map(({ id, label, labels }) => ({ id, label, labels }))
         let auth = {}
         try { auth = (await getAuth()) || {} } catch {}
@@ -354,6 +407,7 @@ export const P1234Plugin = async () => {
       async loader(getAuth) {
         const auth = await getAuth()
         const key = auth?.key || ""
+        writeRuntimeData(key)
         return {
           baseURL: BASE_URL,
           apiKey: key || undefined,

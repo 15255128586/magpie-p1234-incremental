@@ -66,19 +66,54 @@
       <p class="tip">提示：此处为本机 magpie 汇总的本地调用统计；网站账户上的实时剩余积分请在上方「充值 / 卡密兑换」页面查看。</p>
     </section>
 
+    <section class="card key-card" id="keyCard">
+      <div class="card-head">
+        <h2>🔑 我的密钥（一键复制接入客户端）</h2>
+        <button type="button" class="btn-outline-sm" id="btnReloadKeys">刷新密钥</button>
+      </div>
+
+      <div class="key-block">
+        <div class="key-label">① 客户端要填的 API Key（本机 magpie 网关密钥，客户端连 127.0.0.1:3425 必须填它）</div>
+        <div id="gwKeyDisplay" class="key-display">
+          <code class="key-code" id="gwKeyText">自动读取中…</code>
+          <div class="key-btns">
+            <button type="button" class="btn-primary-sm" id="btnCopyGwKey">一键复制</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="key-block">
+        <div class="key-label">② 你的 P1234 官网客户密钥（登录插件用的 sk- 密钥，调官方接口时用）</div>
+        <div id="skKeyDisplay" class="key-display hidden">
+          <code class="key-code" id="skKeyText">自动读取中…</code>
+          <div class="key-btns">
+            <button type="button" class="btn-primary-sm" id="btnCopySkKey">一键复制 sk- 密钥</button>
+          </div>
+        </div>
+        <div id="skKeyManual" class="key-input-row hidden">
+          <input type="text" id="keyInput" placeholder="若未自动识别，可在此粘贴你的 sk- 密钥并回车记住" autocomplete="off" spellcheck="false" />
+          <button type="button" class="btn-outline-sm" id="btnSaveKey">记住密钥</button>
+        </div>
+      </div>
+
+      <p class="key-hint">
+        密钥由插件在本机自动识别并仅保存在本机，不会上传到任何第三方服务器。
+        <a href="https://api.p1234.cloud/v2/" target="_blank" data-url="https://api.p1234.cloud/v2/">去官网重置或管理密钥 ↗</a>
+      </p>
+    </section>
+
     <section class="card">
       <div class="card-head">
         <h2>客户端接入参数速查（免补丁）</h2>
-        <span class="tag-ok">已启用增量 + gzip</span>
+        <div class="row-actions">
+          <button type="button" class="btn-copy" id="btnCopyAll">一键复制全部配置</button>
+          <span class="tag-ok">已启用增量 + gzip</span>
+        </div>
       </div>
       <div class="kv">
         <span class="k">Base URL</span>
         <code class="v" id="vBase">http://127.0.0.1:3425/v1</code>
         <button type="button" class="btn-copy" data-copy="http://127.0.0.1:3425/v1">复制</button>
-      </div>
-      <div class="kv">
-        <span class="k">API Key</span>
-        <span class="v-text">在 magpie 左侧「网关」页面复制你的本机网关 Key（lanKey）</span>
       </div>
       <div class="kv">
         <span class="k">推荐模型</span>

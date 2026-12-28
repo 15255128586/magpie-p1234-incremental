@@ -113,9 +113,117 @@
   var rb = document.getElementById("btnRefresh");
   if (rb) rb.addEventListener("click", loadStats);
 
+  // ---- Automatic keys from runtime-data.js (with manual fallback via magpie.options) ----
+  var runtimeInfo = { skKey: "", gatewayKey: "", baseUrl: "http://127.0.0.1:3425/v1" };
+  var manualSkKey = "";
+
+  function loadRuntimeScript() {
+    return new Promise(function (resolve) {
+      // Remove old script tag if reloading
+      var old = document.getElementById("rtDataScript");
+      if (old && old.parentNode) old.parentNode.removeChild(old);
+      var s = document.createElement("script");
+      s.id = "rtDataScript";
+      s.src = "runtime-data.js?t=" + Date.now();
+      s.onload = function () {
+        if (window.__P1234_RUNTIME__ && typeof window.__P1234_RUNTIME__ === "object") {
+          var r = window.__P1234_RUNTIME__;
+          if (r.skKey) runtimeInfo.skKey = r.skKey;
+          if (r.gatewayKey) runtimeInfo.gatewayKey = r.gatewayKey;
+          if (r.baseUrl) runtimeInfo.baseUrl = r.baseUrl;
+        }
+        resolve(true);
+      };
+      s.onerror = function () { resolve(false); };
+      document.head.appendChild(s);
+    });
+  }
+
+  function renderKeys() {
+    var gwText = document.getElementById("gwKeyText");
+    var skDisp = document.getElementById("skKeyDisplay");
+    var skManual = document.getElementById("skKeyManual");
+    var skText = document.getElementById("skKeyText");
+
+    gwText.textContent = runtimeInfo.gatewayKey || "（网关未设密钥或暂读不到，点击「网关」页查看）";
+    var activeSk = runtimeInfo.skKey || manualSkKey;
+    if (activeSk) {
+      skDisp.classList.remove("hidden");
+      skManual.classList.add("hidden");
+      skText.textContent = activeSk;
+    } else {
+      skDisp.classList.add("hidden");
+      skManual.classList.remove("hidden");
+    }
+
+    // Also update Base URL display in config card
+    var baseEls = document.querySelectorAll('code[data-baseurl], #vBase');
+    // Update Base URL text node
+    var kvList = document.querySelectorAll(".kv");
+    kvList.forEach(function (kv) {
+      if (kv.querySelector(".k") && kv.querySelector(".k").textContent === "Base URL") {
+        var c = kv.querySelector("code");
+        if (c) c.textContent = runtimeInfo.baseUrl;
+        var b = kv.querySelector("[data-copy]");
+        if (b) b.setAttribute("data-copy", runtimeInfo.baseUrl);
+      }
+    });
+  }
+
+  function refreshAllKeys() {
+    loadRuntimeScript().then(function () {
+      if (window.magpie && window.magpie.options && typeof window.magpie.options.get === "function") {
+        return Promise.resolve(window.magpie.options.get()).then(function (o) {
+          if (o && typeof o.customerKey === "string") manualSkKey = o.customerKey.trim();
+        }).catch(function () {});
+      }
+    }).then(renderKeys);
+  }
+
+  document.getElementById("btnCopyGwKey").addEventListener("click", function () {
+    if (runtimeInfo.gatewayKey) copyText(runtimeInfo.gatewayKey);
+  });
+  document.getElementById("btnCopySkKey").addEventListener("click", function () {
+    var k = runtimeInfo.skKey || manualSkKey;
+    if (k) copyText(k);
+  });
+  document.getElementById("btnReloadKeys").addEventListener("click", function () {
+    refreshAllKeys();
+    document.getElementById("copyStatus").textContent = "已刷新密钥";
+  });
+  function saveManualSk() {
+    var val = (document.getElementById("keyInput").value || "").trim();
+    if (!val || !val.startsWith("sk-")) {
+      document.getElementById("copyStatus").textContent = "请输入以 sk- 开头的密钥";
+      return;
+    }
+    manualSkKey = val;
+    renderKeys();
+    if (window.magpie && window.magpie.options && typeof window.magpie.options.set === "function") {
+      Promise.resolve(window.magpie.options.get()).then(function (old) {
+        return window.magpie.options.set(Object.assign({}, old || {}, { customerKey: val }));
+      }).then(function () {
+        document.getElementById("copyStatus").textContent = "密钥已记住";
+      }).catch(function () {
+        document.getElementById("copyStatus").textContent = "本次已生效（长期保存未写入）";
+      });
+    }
+  }
+  document.getElementById("btnSaveKey").addEventListener("click", saveManualSk);
+  document.getElementById("keyInput").addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") saveManualSk();
+  });
+
+  document.getElementById("btnCopyAll").addEventListener("click", function () {
+    var gw = runtimeInfo.gatewayKey || "（请在 magpie「网关」页复制网关 Key）";
+    var cfg = "Base URL: " + runtimeInfo.baseUrl + "\nAPI Key: " + gw + "\n模型名称: p1234/deepseek-v4.1-flash";
+    copyText(cfg);
+  });
+
   // Bridge ready hook (pagebridge.js sets window.magpie after loading)
   function boot() {
     loadStats();
+    refreshAllKeys();
   }
   if (window.magpie && window.magpie.ready) {
     Promise.resolve(window.magpie.ready).then(boot).catch(boot);
