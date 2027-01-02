@@ -1,6 +1,6 @@
 {
   "name": "magpie-p1234-incremental",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "P1234 login-to-use provider plugin for magpie: incremental + gzip upload with zero-rehash object memo, precise 409 missing-block self-heal, live balance card and one-click top-up",
   "type": "module",
   "main": "./index.mjs",
@@ -46,7 +46,7 @@
     "maxConcurrency": 10
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test --test-force-exit test/*.test.mjs",
     "bench": "node test/bench.mjs",
     "check": "node --check index.mjs && npm test"
   }
