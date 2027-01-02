@@ -1,7 +1,7 @@
 {
   "name": "magpie-p1234-incremental",
-  "version": "1.1.8",
-  "description": "P1234 login-to-use provider plugin for magpie: auto-configures P1234 relay on API Key sign-in with incremental + gzip upload, live balance card and one-click top-up",
+  "version": "2.0.0",
+  "description": "P1234 login-to-use provider plugin for magpie: incremental + gzip upload with zero-rehash object memo, precise 409 missing-block self-heal, live balance card and one-click top-up",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -9,6 +9,7 @@
   },
   "files": [
     "index.mjs",
+    "data.json",
     "README.md"
   ],
   "repository": {
@@ -43,5 +44,10 @@
       "usage:summary"
     ],
     "maxConcurrency": 10
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "bench": "node test/bench.mjs",
+    "check": "node --check index.mjs && npm test"
   }
 }

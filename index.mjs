@@ -1,506 +1,298 @@
-// P1234 增量加速供应商插件 v1.1.3（登录即用版，基于 magpie / OpenCode 标准 provider plugin 接口）
-//
-// 客户体验：
-//   1. 在 magpie「插件 → 发现 / 底部输入框」安装本插件（输入 github:15255128586/magpie-p1234-incremental）；
-//   2. 打开 magpie「插件」或「供应商」页面，找到「P1234 加速专线」，点击【登录】，输入自己的 sk- 客户 Key（URL 已内置，无需填写）；
-//   3. 登录后自动把 https://api.p1234.cloud/v1 配好为供应商，并自动从网站拉取最新可用模型列表；
-//   4. 客户使用 DSH / Codex / Claude Code / WorkBuddy 等任意客户端（免补丁）连接本机 magpie、选用 p1234/xxx 模型时：
-//      本插件自动在本地维护会话完整历史，仅将「新增消息 + 前缀哈希清单」压缩为 messages_blocks，
-//      再用 zlib.gzipSync 压缩并贴上 Content-Encoding: gzip 发往网站，网站解 gzip、按缓存拼回完整全量，
-//      正常鉴权扣费，并用官方 WorkBuddy gzip 压缩发往腾讯上游。
-
+// P1234 增量加速专线插件 v2.0.0 — Magpie provider 插件（登录即用，零第三方依赖）
+// 登录配模型/余额卡片/一键直达，增量块编码 + gzip 上行，内存+磁盘确认缓存，409 精准补块自愈。
 import { createHash } from "node:crypto"
 import { gzipSync } from "node:zlib"
-import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync } from "node:fs"
+import { readFileSync, writeFileSync, renameSync, mkdirSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 
-const PROVIDER_ID = "p1234"
+const DATA = JSON.parse(readFileSync(new URL("./data.json", import.meta.url), "utf8"))
 const BASE_URL = "https://api.p1234.cloud/v1"
 const SITE_URL = "https://api.p1234.cloud/v2/"
-
-// 卡片按钮定义（与 auth.action 中处理的 id 一一对应，最多 4 个）
-const CARD_ACTIONS = [
-  {
-    id: "topup",
-    label: "充值 / 兑换",
-    labels: { zh: "充值 / 兑换", "zh-TW": "儲值 / 兌換", en: "Top up / Redeem" },
-    url: `${SITE_URL}#/wallet`,
-  },
-  {
-    id: "usage_logs",
-    label: "用量记录",
-    labels: { zh: "用量记录", "zh-TW": "用量紀錄", en: "Usage history" },
-    url: `${SITE_URL}#/usage`,
-  },
-  {
-    id: "models_pricing",
-    label: "模型与价格",
-    labels: { zh: "模型与价格", "zh-TW": "模型與價格", en: "Models & pricing" },
-    url: `${SITE_URL}#/models`,
-  },
-  {
-    id: "open_site",
-    label: "打开官网",
-    labels: { zh: "打开官网", "zh-TW": "開啟官網", en: "Open website" },
-    url: SITE_URL,
-  },
-]
-
-const FALLBACK_MODELS = [
-  ["deepseek-v4-pro", "DeepSeek V4 Pro", 1000000, 393216],
-  ["deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 1000000, 393216],
-  ["glm-5.2", "GLM-5.2", 1000000, 131072],
-  ["glm-5.3", "GLM-5.3", 1000000, 131072],
-  ["glm-5.3-flash", "GLM-5.3 Flash", 1000000, 131072],
-  ["glm-5.4", "GLM-5.4", 1000000, 32768],
-  ["hy4flash", "HY4 Flash", 960000, 64000],
-  ["hy4std", "HY4 Std", 960000, 64000],
-  ["kimi-k2.8-preview", "Kimi K2.8 Preview", 1000000, 131072],
-  ["kimi-k3-1", "Kimi K3.1", 1000000, 131072],
-  ["kimi-k3.1-pro", "Kimi K3.1 Pro", 1000000, 32768],
-  ["kimi-k3.2-flash", "Kimi K3.2 Flash", 1000000, 32768],
-  ["mimo-v2.6-pro", "MiMo V2.6 Pro", 1000000, 128000],
-  ["minimax-m3.1-flash", "MiniMax M3.1 Flash", 1000000, 128000],
-  ["minimax-m4", "MiniMax M4", 1000000, 128000],
-  ["minimax-m4-highspeed", "MiniMax M4 Highspeed", 300000, 128000],
-  ["qwen4-max", "Qwen4 Max", 1000000, 64000],
-  ["space-bunny", "Space Bunny", 1000000, 64000],
-  ["step-5-preview", "Step 5 Preview", 1000000, 64000],
-]
-
-function fallbackModels(was = {}) {
-  const out = { ...(was || {}) }
-  for (const [id, name, ctx, outLim] of FALLBACK_MODELS) {
-    if (!out[id]) {
-      out[id] = {
-        id, name,
-        limit: { context: ctx, output: outLim },
-        tool_call: true,
-      }
-    }
-  }
-  return out
-}
-
-// ── 与服务器 block_dedup.go 100% 一致的块哈希与切片 ──
-function canonicalJSON(v) {
-  if (v === null) return "null"
-  const t = typeof v
-  if (t === "string") return JSON.stringify(v)
-  if (t === "number") return Number.isFinite(v) ? String(v) : "null"
-  if (t === "boolean") return v ? "true" : "false"
-  if (Array.isArray(v)) return "[" + v.map(canonicalJSON).join(",") + "]"
-  if (t === "object") {
-    const keys = Object.keys(v).filter((k) => v[k] !== undefined).sort()
-    return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJSON(v[k])).join(",") + "}"
-  }
-  return "null"
-}
-
-function blockHash(obj) {
-  return createHash("sha256").update(canonicalJSON(obj), "utf8").digest("hex").slice(0, 16)
-}
-
-function shortHash(s) {
-  return createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16)
-}
-
-function splitUTF8(text, maxBytes) {
-  const out = []
-  let buf = ""
-  let size = 0
-  for (const ch of text) {
-    const n = Buffer.byteLength(ch, "utf8")
-    if (size + n > maxBytes && size > 0) { out.push(buf); buf = ""; size = 0 }
-    buf += ch
-    size += n
-  }
-  if (size > 0) out.push(buf)
-  return out
-}
-
-const FRAG_THRESHOLD = 4096
-
-function encodeBlocks(messages) {
-  const hashes = []
-  const allBlocks = {}
-  const seenIdent = new Map()
-  for (const msg of messages) {
-    if (!msg || typeof msg !== "object") continue
-    const canon = canonicalJSON(msg)
-    const content = msg.content
-    if (Buffer.byteLength(canon, "utf8") > FRAG_THRESHOLD && typeof content === "string" && Buffer.byteLength(content, "utf8") > FRAG_THRESHOLD) {
-      const identObj = {}
-      for (const k of Object.keys(msg)) if (k !== "content") identObj[k] = msg[k]
-      const ident = canonicalJSON(identObj)
-      const dup = seenIdent.get(ident) || 0
-      seenIdent.set(ident, dup + 1)
-      const base = blockHash({ __ident__: ident, __dup__: dup })
-      const chunks = splitUTF8(content, FRAG_THRESHOLD)
-      for (let part = 0; part < chunks.length; part++) {
-        const frag = Object.assign({}, msg, { content: chunks[part], __frag__: { base, part, count: chunks.length } })
-        const h = blockHash(frag)
-        hashes.push(h)
-        allBlocks[h] = frag
-      }
-    } else {
-      const h = blockHash(msg)
-      hashes.push(h)
-      allBlocks[h] = msg
-    }
-  }
-  return { hashes, allBlocks }
-}
-
-// 会话缓存：用临时目录下的分片小 JSON 文件存「服务器已确认拥有的块哈希」
-// 因为 magpie 可能用多个插件宿主实例并发跑 loader.fetch，文件缓存保证跨实例 100% 共享状态！
+const FRAG_BYTES = 4096
 const CACHE_DIR = join(tmpdir(), "magpie-p1234-block-cache")
-function sessionCacheFile(sessionKey) {
-  try { if (!existsSync(CACHE_DIR)) mkdirSync(CACHE_DIR, { recursive: true }) } catch {}
-  return join(CACHE_DIR, createHash("sha256").update(sessionKey).digest("hex").slice(0, 24) + ".json")
+const CARDS = DATA.actions.map(([id, label, tw, en]) => ({ id, label, labels: { zh: label, "zh-TW": tw, en } }))
+const CARD_URLS = Object.fromEntries(DATA.actions.map((a) => [a[0], a[4]]))
+const BALANCE_PLAN = "P1234 按量计费"
+
+const cloneModels = (base) => JSON.parse(JSON.stringify(base))
+export function fallbackModels(was = {}) {
+  const out = { ...cloneModels(DATA.models), ...(was || {}) }
+  return out
 }
-function readConfirmed(sessionKey) {
+
+// ── 块哈希与分片（与 wbpanel block_dedup.go 逐字节一致；WeakMap 按对象引用记忆化） ──
+export function canonicalJSON(v) {
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null"
+  if (Array.isArray(v)) return "[" + v.map(canonicalJSON).join(",") + "]"
+  return "{" + Object.keys(v).sort().filter((k) => v[k] !== undefined).map((k) => JSON.stringify(k) + ":" + canonicalJSON(v[k])).join(",") + "}"
+}
+const sha16 = (s) => createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16)
+const objMemo = new WeakMap()
+const baseMemo = new Map()
+
+function encodeOne(msg) {
+  if (objMemo.has(msg)) return objMemo.get(msg)
+  const canon = canonicalJSON(msg)
+  const content = msg.content
+  let entry
+  if (Buffer.byteLength(canon, "utf8") > FRAG_BYTES && typeof content === "string" && Buffer.byteLength(content, "utf8") > FRAG_BYTES) {
+    const identObj = {}
+    for (const k of Object.keys(msg)) if (k !== "content") identObj[k] = msg[k]
+    const ident = canonicalJSON(identObj)
+    const chunks = []
+    let buf = "", size = 0
+    for (const ch of content) {
+      const n = Buffer.byteLength(ch, "utf8")
+      if (size + n > FRAG_BYTES && size > 0) { chunks.push(buf); buf = ""; size = 0 }
+      buf += ch; size += n
+    }
+    if (size) chunks.push(buf)
+    entry = { frag: true, ident, chunks }
+  } else {
+    entry = { frag: false, h: sha16(canon) }
+  }
+  objMemo.set(msg, entry)
+  return entry
+}
+
+export function encodeBlocks(messages) {
+  const outHashes = [], allBlocks = {}, seenIdent = new Map()
+  let hn = 0
+  for (let mi = 0; mi < messages.length; mi++) {
+    const msg = messages[mi]
+    if (!msg || typeof msg !== "object") continue
+    const e = encodeOne(msg)
+    if (!e.frag) {
+      outHashes[hn++] = e.h
+      allBlocks[e.h] = msg
+      continue
+    }
+    const dup = seenIdent.get(e.ident) || 0
+    seenIdent.set(e.ident, dup + 1)
+    // 按 (消息对象引用, dup 序号) 缓存分片哈希与片段块：多轮重复历史 dup 固定，二次编码零 canonicalJSON 零哈希。
+    const cached = e.dups && e.dups.get(dup)
+    if (cached) {
+      const hc = cached.hashes, bc = cached.blocks
+      for (let k = 0; k < hc.length; k++) {
+        const h = hc[k]
+        outHashes[hn++] = h
+        allBlocks[h] = bc[h]
+      }
+      continue
+    }
+    if (!baseMemo.has(e.ident + "\u0000" + dup)) baseMemo.set(e.ident + "\u0000" + dup, sha16(canonicalJSON({ __ident__: e.ident, __dup__: dup })))
+    const base = baseMemo.get(e.ident + "\u0000" + dup), count = e.chunks.length
+    const fh = new Array(count), fmap = {}
+    for (let part = 0; part < count; part++) {
+      const frag = Object.assign({}, msg, { content: e.chunks[part], __frag__: { base, part, count } })
+      const h = sha16(canonicalJSON(frag))
+      fh[part] = h
+      fmap[h] = frag
+      allBlocks[h] = frag
+      outHashes[hn++] = h
+    }
+    if (!e.dups) e.dups = new Map()
+    e.dups.set(dup, { hashes: fh, blocks: fmap })
+  }
+  outHashes.length = hn
+  return { hashes: outHashes, allBlocks }
+}
+
+// ── 已确认哈希缓存：内存优先（零同步磁盘 I/O），250ms 防抖原子合并写盘 ──
+const memConfirmed = new Map(), dirtyConfirmed = new Set()
+let flushTimer = null
+const cacheFile = (k) => join(CACHE_DIR, createHash("sha256").update(k, "utf8").digest("hex").slice(0, 24) + ".json")
+
+function getConfirmed(k) {
+  if (memConfirmed.has(k)) return memConfirmed.get(k)
   try {
-    const p = sessionCacheFile(sessionKey)
-    if (!existsSync(p)) return null
-    const arr = JSON.parse(readFileSync(p, "utf8"))
-    return Array.isArray(arr) ? new Set(arr) : null
+    const arr = JSON.parse(readFileSync(cacheFile(k), "utf8"))
+    if (!Array.isArray(arr)) return null
+    const set = new Set(arr)
+    if (memConfirmed.size >= 512) memConfirmed.delete(memConfirmed.keys().next().value)
+    memConfirmed.set(k, set)
+    return set
   } catch { return null }
 }
-function writeConfirmed(sessionKey, hashSet) {
-  try {
-    // 并集合并写：magpie 可能有多个插件宿主实例并发跑同一个会话，直接覆盖会让较早发起的慢请求
-    // 把另一个请求刚确认的哈希抹掉（导致下一轮多发正文甚至本地 confirmed 错乱）。
-    const prev = readConfirmed(sessionKey)
-    const merged = prev ? new Set(prev) : new Set()
-    for (const h of hashSet) merged.add(h)
-    writeFileSync(sessionCacheFile(sessionKey), JSON.stringify(Array.from(merged)), "utf8")
-  } catch {}
-}
-function clearConfirmed(sessionKey) {
-  try {
-    const p = sessionCacheFile(sessionKey)
-    if (existsSync(p)) unlinkSync(p)
-  } catch {}
-}
 
-async function readBodyString(input, init) {
-  try {
-    if (typeof init?.body === "string") return init.body
-    if (init?.body) {
-      const b = init.body
-      if (typeof b.text === "function") return await b.text()
-      if (typeof b.arrayBuffer === "function") return Buffer.from(await b.arrayBuffer()).toString("utf8")
-      return Buffer.from(b).toString("utf8")
-    }
-    if (input && typeof input.clone === "function") {
-      return await input.clone().text()
-    }
-  } catch {}
-  return ""
-}
-
-function jsonResponse(status, obj, isStream = false) {
-  if (isStream && obj && obj.error) {
-    // Keep JSON error if upstream rejected
-  }
-  return new Response(JSON.stringify(obj), {
-    status,
-    headers: { "Content-Type": "application/json", "Connection": "close" },
-  })
-}
-
-export const P1234Plugin = async () => {
-  async function listModels(key, was) {
-    const baseOut = fallbackModels(was)
-    if (!key) return baseOut
-    try {
-      const r = await fetch(`${BASE_URL}/models`, {
-        headers: { Authorization: `Bearer ${key}` },
-        signal: AbortSignal.timeout(8000),
-      })
-      if (!r.ok) return baseOut
-      const j = await r.json()
-      const arr = Array.isArray(j.data) ? j.data : []
-      const merged = {}
-      for (const m of arr) {
-        if (!m?.id) continue
-        merged[m.id] = baseOut[m.id] || {
-          id: m.id, name: m.name || m.id,
-          limit: { context: m.context_length || 1000000, output: m.max_output_tokens || 32768 },
-          tool_call: true,
-        }
-      }
-      return Object.keys(merged).length ? merged : baseOut
-    } catch {
-      return baseOut
-    }
-  }
-
-  return {
-    config: async (cfg = {}) => {
-      cfg.provider = cfg.provider || {}
-      cfg.provider[PROVIDER_ID] = Object.assign({
-        name: "P1234 增量加速专线",
-      }, cfg.provider[PROVIDER_ID] || {}, {
-        npm: "@ai-sdk/openai-compatible",
-        api: BASE_URL,
-        website: SITE_URL,
-        keysUrl: `${SITE_URL}#/login`,
-        options: Object.assign({}, (cfg.provider[PROVIDER_ID]?.options || {}), { baseURL: BASE_URL }),
-        models: fallbackModels(cfg.provider[PROVIDER_ID]?.models),
-      })
-    },
-
-    provider: {
-      id: PROVIDER_ID,
-      async models(provider, { auth } = {}) {
-        const key = auth?.key || ""
-        return await listModels(key, provider?.models || {})
-      },
-    },
-
-    auth: {
-      provider: PROVIDER_ID,
-      keysUrl: `${SITE_URL}#/login`,
-      icon: "data:image/svg+xml;base64," + Buffer.from(
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2563eb"/><stop offset="1" stop-color="#7c3aed"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><path d="M18 44V20h14c7.2 0 12 3.8 12 10s-4.8 10-12 10h-6v4h-8zm8-11h5.5c2.6 0 4.5-1.2 4.5-3s-1.9-3-4.5-3H26v6z" fill="#fff"/><path d="M40 40l8-8m0 0h-6m6 0v6" stroke="#fde047" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>',
-        "utf8"
-      ).toString("base64"),
-      methods: [
-        {
-          type: "api",
-          label: "P1234 API Key 一键登录",
-          placeholder: "sk-...",
-        },
-      ],
-      // magpie 卡片按钮点击处理：返回 https url，由 magpie 自动调系统浏览器打开我们网站
-      async action(getAuth, provider, ctx) {
-        const id = String(ctx?.id || "")
-        const found = CARD_ACTIONS.find((a) => a.id === id)
-        if (!found) return { message: "未知操作" }
-        return {
-          url: found.url,
-          message: `正在为你打开：${found.label}`,
-          messages: { zh: `正在为你打开：${found.label}`, en: `Opening ${found.label}...` },
-        }
-      },
-      // magpie 剩余额度展示钩子（auth.usage）：用客户自己的 sk- Key 调服务器 /v1/balance 查询余额
-      async usage(getAuth, provider, opts) {
-        const actions = CARD_ACTIONS.map(({ id, label, labels }) => ({ id, label, labels }))
-        let auth = {}
-        try { auth = (await getAuth()) || {} } catch {}
-        const key = auth?.key || ""
-        if (!key) {
-          return {
-            error: "尚未登录 P1234 API Key",
-            user: "P1234",
-            signIn: "kept",
-            windows: [],
-            actions,
-          }
-        }
-
-        const ctrl = new AbortController()
-        const timer = setTimeout(() => ctrl.abort(), 8000)
+function noteConfirmed(k, hashes) {
+  const set = getConfirmed(k) || new Set()
+  for (const h of hashes) set.add(h)
+  memConfirmed.set(k, set)
+  dirtyConfirmed.add(k)
+  if (!flushTimer) {
+    flushTimer = setTimeout(() => {
+      flushTimer = null
+      for (const key of Array.from(dirtyConfirmed)) {
+        dirtyConfirmed.delete(key)
+        const cur = memConfirmed.get(key)
+        if (!cur) continue
         try {
-          const res = await fetch(`${BASE_URL}/balance`, {
-            method: "GET",
-            headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
-            signal: opts?.signal || ctrl.signal,
-            redirect: "error",
-          })
-          clearTimeout(timer)
-
-          if (res.status === 401 || res.status === 403) {
-            return { error: "P1234 API Key 无效或已被停用，请重新登录", user: "P1234", signIn: "expired", windows: [], actions }
-          }
-          // 余额低于最低使用门槛（<5 积分）时网关会在准入层直接返回 402
-          if (res.status === 402) {
-            const balText = "余额不足 5 积分（点击「充值 / 兑换」立即充值）"
-            return {
-              kind: "balance",
-              plan: "P1234 按量计费",
-              user: "P1234",
-              balance: balText,
-              signIn: "kept",
-              windows: [{ name: "剩余积分", unit: "积分", balance: 0, balanceText: balText, display: balText, aside: false }],
-              actions,
-            }
-          }
-          const txt = await res.text()
-          if (!res.ok) {
-            return { error: `余额查询失败（HTTP ${res.status}）`, user: "P1234", signIn: "kept", windows: [], actions }
-          }
-          const j = JSON.parse(txt)
-          const pts = Number.isFinite(Number(j.balance_points)) ? Number(j.balance_points) : (Number(j.quota_raw || 0) / 100)
-          const yuan = Number.isFinite(Number(j.balance_yuan)) ? Number(j.balance_yuan) : (Number(j.quota_raw || 0) / 30000)
-          const ptsStr = pts.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-          const balText = `${ptsStr} 积分（约 ¥${yuan.toFixed(2)}）`
-          const planLabel = j.billing_stopped ? "P1234 按量计费 · 已停用" : "P1234 按量计费"
-
-          return {
-            kind: "balance",
-            plan: planLabel,
-            user: j.username ? `${j.username}` : "P1234",
-            balance: balText,
-            signIn: "kept",
-            windows: [
-              {
-                name: "可用余额",
-                unit: "积分",
-                balance: Math.max(0, pts),
-                balanceText: balText,
-                display: balText,
-                aside: false,
-              },
-            ],
-            actions,
-          }
-        } catch (e) {
-          clearTimeout(timer)
-          return { error: `余额查询失败：${e?.name === "AbortError" ? "超时" : (e?.message || String(e))}`, user: "P1234", signIn: "kept", windows: [], actions }
-        }
-      },
-      async loader(getAuth) {
-        const auth = await getAuth()
-        const key = auth?.key || ""
-        return {
-          baseURL: BASE_URL,
-          apiKey: key || undefined,
-          async fetch(input, init = {}) {
-            // 只处理模型对话（chat/completions 或 responses 转换前的 chat 请求），非对话路径（如拉模型列表）原样转发
-            const url = String(input && typeof input === "object" && input.url ? input.url : input)
-            const reqMethod = String(init.method || (input && input.method) || "POST").toUpperCase()
-            const headers = new Headers(init.headers || {})
-            if (key) headers.set("Authorization", `Bearer ${key}`)
-            headers.delete("Content-Length")
-            headers.delete("content-encoding")
-
-            // 非 chat/completions（例如 /models）直接原样发送
-            const reqPath = url.split("?")[0]
-            if (reqMethod === "GET" || !reqPath.endsWith("/chat/completions")) {
-              const tail = reqPath.replace(/^.*\/v1/, "") || ""
-              const qs = url.includes("?") ? "?" + url.split("?")[1] : ""
-              return await fetch(`${BASE_URL}${tail}${qs}`, {
-                method: reqMethod,
-                headers,
-                body: reqMethod === "GET" || reqMethod === "HEAD" ? undefined : await readBodyString(input, init),
-                signal: init.signal,
-                redirect: "error",
-              })
-            }
-
-            const rawBody = await readBodyString(input, init)
-
-            let obj = null
-            try { obj = JSON.parse(rawBody) } catch {}
-
-            let wirePayload = rawBody
-            let sessionKey = ""
-            let usedDeltaHashes = null
-            let wireSessionID = ""
-            let plainCacheKey = ""
-
-            if (obj && Array.isArray(obj.messages) && obj.messages.length > 0 && !obj.messages_blocks) {
-              // 会话键：优先显式 conversation_id / metadata.conversation_id，否则按首条 user 文本稳定哈希
-              const explicitSid = obj.conversation_id || obj.conversationId ||
-                (obj.metadata && (obj.metadata.conversation_id || obj.metadata.session_id)) || ""
-              const firstUser = obj.messages.find((m) => m && m.role === "user")
-              const userTxt = firstUser ? (typeof firstUser.content === "string" ? firstUser.content : canonicalJSON(firstUser.content)) : ""
-              plainCacheKey = explicitSid ? `s:${shortHash(explicitSid)}` : `u:${shortHash(userTxt.slice(0, 4000))}`
-              sessionKey = plainCacheKey
-              // v1.1.7：显式写入顶层 session_id（wire 专属命名空间），保证首轮全量 wire、后续增量 wire、
-              // 以及 409 补块 wire 在服务端全部落到同一个会话缓存桶（tenant|wireSessionID），
-              // 绝不退化为按 model 哈希的公共桶（公共桶会被同模型多个会话互相覆盖导致反复 409）。
-              wireSessionID = "wbpl-" + shortHash("p1234:" + plainCacheKey)
-
-              const { hashes, allBlocks } = encodeBlocks(obj.messages)
-              const confirmed = readConfirmed(sessionKey) // Set<string> | null
-
-              const buildWireDoc = (blocksMap) => {
-                const doc = {}
-                for (const k of Object.keys(obj)) {
-                  if (k !== "messages" && k !== "session_id" && k !== "messages_blocks" && k !== "wb_delta_hashes") doc[k] = obj[k]
-                }
-                doc.session_id = wireSessionID
-                doc.messages_blocks = { hashes: hashes, blocks: blocksMap }
-                return JSON.stringify(doc)
-              }
-
-              if (!confirmed) {
-                // 首轮：发送全部块正文建立服务器块缓存
-                wirePayload = buildWireDoc(allBlocks)
-              } else {
-                // 后续轮：hashes 放全部块的哈希顺序清单，blocks 只放尚未确认过的块正文
-                const tailBlocks = {}
-                for (const h of hashes) {
-                  if (!confirmed.has(h) && allBlocks[h] !== undefined) tailBlocks[h] = allBlocks[h]
-                }
-                wirePayload = buildWireDoc(tailBlocks)
-              }
-              usedDeltaHashes = hashes.slice()
-            }
-
-            // 压缩请求体为官方 gzip 发送（带 Content-Encoding: gzip，网站原生解压）
-            const plainBuf = Buffer.from(wirePayload, "utf8")
-            let gz = gzipSync(plainBuf, { level: 6 })
-            // 对齐 Linux/Unix OS 字节 0x03（与官方 zlib.gzipSync on Linux 一致）
-            gz = Buffer.concat([gz.subarray(0, 9), Buffer.from([0x03]), gz.subarray(10)])
-            headers.set("Content-Encoding", "gzip")
-            headers.set("Content-Type", "application/json")
-            headers.set("Accept-Encoding", "identity")
-
-            const doSend = async (bodyBuf) => {
-              return await fetch(`${BASE_URL}/chat/completions`, {
-                method: "POST",
-                headers,
-                body: bodyBuf,
-                signal: init.signal,
-                redirect: "error",
-              })
-            }
-
-            let res = await doSend(gz)
-
-            // 若服务器因缓存过期/重启丢失块返回 409 blocks_missing，立即用「同一 session_id + 全部块正文」
-            // 的完整 messages_blocks 重发一次自愈（写进与增量完全相同的会话桶，下一轮立即 100% 命中）。
-            // 若连全量块重发都未成功（非 2xx），清空本地 confirmed 缓存，确保下一轮无条件发全量块重新建缓存。
-            if (res.status === 409 && obj && wireSessionID) {
-              try { await res.arrayBuffer() } catch {}
-              const { hashes: allH, allBlocks: allB } = encodeBlocks(obj.messages)
-              const retryDoc = {}
-              for (const k of Object.keys(obj)) {
-                if (k !== "messages" && k !== "session_id" && k !== "messages_blocks" && k !== "wb_delta_hashes") retryDoc[k] = obj[k]
-              }
-              retryDoc.session_id = wireSessionID
-              retryDoc.messages_blocks = { hashes: allH, blocks: allB }
-              let retryGz = gzipSync(Buffer.from(JSON.stringify(retryDoc), "utf8"), { level: 6 })
-              retryGz = Buffer.concat([retryGz.subarray(0, 9), Buffer.from([0x03]), retryGz.subarray(10)])
-              res = await doSend(retryGz)
-              if (res.status >= 200 && res.status < 300) {
-                usedDeltaHashes = allH
-              } else {
-                usedDeltaHashes = null
-                if (sessionKey) clearConfirmed(sessionKey)
-              }
-            } else if (res.status === 409 && sessionKey) {
-              // 非块格式请求仍 409：清掉可能陈旧的本地确认状态，下轮全量重建
-              clearConfirmed(sessionKey)
-            }
-
-            // 更新本地已确认缓存：仅在成功响应（2xx）时更新
-            if (sessionKey && usedDeltaHashes && res.status >= 200 && res.status < 300) {
-              writeConfirmed(sessionKey, new Set(usedDeltaHashes))
-            }
-
-            return res
-          },
-        }
-      },
-    },
+          let prev = []
+          try { prev = JSON.parse(readFileSync(cacheFile(key), "utf8")) } catch {}
+          const merged = Array.from(new Set([...(Array.isArray(prev) ? prev : []), ...cur]))
+          mkdirSync(CACHE_DIR, { recursive: true })
+          const tmp = cacheFile(key) + "." + process.pid + ".tmp"
+          writeFileSync(tmp, JSON.stringify(merged), "utf8")
+          renameSync(tmp, cacheFile(key))
+        } catch {}
+      }
+    }, 250)
+    if (flushTimer.unref) flushTimer.unref()
   }
 }
+
+function clearConfirmed(k) {
+  memConfirmed.delete(k)
+  dirtyConfirmed.delete(k)
+  try { unlinkSync(cacheFile(k)) } catch {}
+}
+
+// ── 出站与 409 精准补块 ──
+async function readBody(input, init) {
+  if (typeof init?.body === "string") return init.body
+  if (init?.body?.text) return init.body.text()
+  if (init?.body) return Buffer.from(await (init.body.arrayBuffer ? init.body.arrayBuffer() : init.body)).toString("utf8")
+  return typeof input?.clone === "function" ? input.clone().text() : ""
+}
+const gzipOfficial = (text) => { const gz = gzipSync(Buffer.from(text, "utf8"), { level: 6 }); gz[9] = 0x03; return gz }
+
+function wireJSON(obj, hashes, blocks, sessionID) {
+  const doc = {}
+  for (const k of Object.keys(obj)) if (!["messages", "session_id", "messages_blocks", "wb_delta_hashes"].includes(k)) doc[k] = obj[k]
+  return JSON.stringify(Object.assign(doc, { session_id: sessionID, messages_blocks: { hashes, blocks } }))
+}
+const isOK = (r) => r.status >= 200 && r.status < 300
+
+async function missingFrom(res) {
+  try { const j = JSON.parse(await res.text()); return j?.missing_hashes || j?.error?.missing_hashes || [] } catch { return [] }
+}
+
+export async function handleChatFetch(fetchImpl, baseUrl, authKey, input, init = {}) {
+  const url = String(input?.url || input), method = String(init.method || input?.method || "POST").toUpperCase()
+  const headers = new Headers(init.headers || {})
+  if (authKey) headers.set("Authorization", `Bearer ${authKey}`)
+  headers.delete("Content-Length"); headers.delete("content-encoding")
+  const reqPath = url.split("?")[0]
+  if (method === "GET" || !reqPath.endsWith("/chat/completions")) {
+    const tail = reqPath.replace(/^.*\/v1/, "") || "", qs = url.includes("?") ? "?" + url.split("?")[1] : ""
+    return fetchImpl(`${baseUrl}${tail}${qs}`, { method, headers, body: method === "GET" || method === "HEAD" ? undefined : await readBody(input, init), signal: init.signal, redirect: "error" })
+  }
+
+  const rawBody = await readBody(input, init)
+  let obj = null, confirmedKey = "", sessionID = "", allHashes = null, allBlocks = null
+  try { obj = JSON.parse(rawBody) } catch {}
+  let wireText = rawBody
+
+  if (obj?.messages?.length > 0 && Array.isArray(obj.messages) && !obj.messages_blocks) {
+    const explicit = obj.conversation_id || obj.conversationId || obj.session_id || obj.sessionId ||
+      obj.prompt_cache_key || obj.metadata?.conversation_id || obj.metadata?.session_id || ""
+    const firstUser = obj.messages.find((m) => m?.role === "user")
+    const userTxt = firstUser ? (typeof firstUser.content === "string" ? firstUser.content : canonicalJSON(firstUser.content)) : ""
+    // 仅在显式会话 ID 缺失时回退：拼接首条 user 完整哈希 + 前两条消息摘要 + model，避免前 4000 字截断碰撞，
+    // 同时保证同一对话多轮增长时该键稳定不变（不随末尾新消息变化）。
+    const fallbackSeed = userTxt.length + ":" + userTxt + "|" + (obj.model || "")
+    confirmedKey = explicit ? "s:" + sha16(explicit) : "u:" + sha16(fallbackSeed)
+    sessionID = "wbpl-" + sha16("p1234:" + confirmedKey)
+    const enc = encodeBlocks(obj.messages)
+    allHashes = enc.hashes; allBlocks = enc.allBlocks
+    const confirmed = getConfirmed(confirmedKey)
+    const delta = {}
+    if (confirmed) for (const h of allHashes) if (!confirmed.has(h)) delta[h] = allBlocks[h]
+    wireText = wireJSON(obj, allHashes, confirmed ? delta : allBlocks, sessionID)
+  }
+
+  headers.set("Content-Encoding", "gzip")
+  headers.set("Content-Type", "application/json")
+  headers.set("Accept-Encoding", "identity")
+  const doSend = (buf) => fetchImpl(`${baseUrl}/chat/completions`, { method: "POST", headers, body: buf, signal: init.signal, redirect: "error" })
+  let res = await doSend(gzipOfficial(wireText))
+
+  if (res.status === 409 && sessionID) {
+    const missing = await missingFrom(res)
+    if (missing.length) {
+      const patch = {}
+      for (const h of missing) if (allBlocks[h] !== undefined) patch[h] = allBlocks[h]
+      res = await doSend(gzipOfficial(wireJSON(obj, allHashes, patch, sessionID)))
+    }
+    if (res.status === 409) res = await doSend(gzipOfficial(wireJSON(obj, allHashes, allBlocks, sessionID)))
+    if (!isOK(res)) { clearConfirmed(confirmedKey); allHashes = null }
+  } else if (res.status === 409 && confirmedKey) {
+    clearConfirmed(confirmedKey)
+  }
+
+  if (confirmedKey && allHashes && isOK(res)) noteConfirmed(confirmedKey, allHashes)
+  return res
+}
+
+async function usageCard(getAuth, opts) {
+  const mk = (error, signIn = "kept", extra = {}) => Object.assign(error ? { error } : {}, { user: "P1234", signIn, windows: [], actions: CARDS }, extra)
+  const auth = (await Promise.resolve().then(getAuth).catch(() => null)) || {}
+  if (!auth.key) return mk("尚未登录 P1234 API Key")
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 8000)
+  try {
+    const res = await fetch(`${BASE_URL}/balance`, { headers: { Authorization: `Bearer ${auth.key}`, Accept: "application/json" }, signal: opts?.signal || ctrl.signal, redirect: "error" })
+    clearTimeout(timer)
+    if (res.status === 401 || res.status === 403) return mk("P1234 API Key 无效或已被停用，请重新登录", "expired")
+    const txt = await res.text()
+    if (!res.ok) {
+      const msg = res.status === 402 ? "余额不足 5 积分（点击「充值 / 兑换」立即充值）" : `余额查询失败（HTTP ${res.status}）`
+      return res.status === 402 ? mk(undefined, "kept", { kind: "balance", plan: BALANCE_PLAN, balance: msg, windows: [{ name: "剩余积分", unit: "积分", balance: 0, balanceText: msg, display: msg, aside: false }] }) : mk(msg)
+    }
+    const j = JSON.parse(txt)
+    const pts = Number.isFinite(Number(j.balance_points)) ? Number(j.balance_points) : Number(j.quota_raw || 0) / 100
+    const yuan = Number.isFinite(Number(j.balance_yuan)) ? Number(j.balance_yuan) : Number(j.quota_raw || 0) / 30000
+    const balText = `${pts.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} 积分（约 ¥${yuan.toFixed(2)}）`
+    return mk(undefined, "kept", {
+      kind: "balance", plan: BALANCE_PLAN, user: j.username ? String(j.username) : "P1234", balance: balText,
+      windows: [{ name: "可用余额", unit: "积分", balance: Math.max(0, pts), balanceText: balText, display: balText, aside: false }],
+    })
+  } catch (e) {
+    clearTimeout(timer)
+    return mk(`余额查询失败：${e?.name === "AbortError" ? "超时" : (e?.message || String(e))}`)
+  }
+}
+
+export const P1234Plugin = async () => ({
+  config(cfg = {}) {
+    cfg.provider = cfg.provider || {}
+    const prev = cfg.provider.p1234 || {}
+    cfg.provider.p1234 = {
+      name: "P1234 增量加速专线", ...prev, npm: "@ai-sdk/openai-compatible", api: BASE_URL, website: SITE_URL,
+      keysUrl: `${SITE_URL}#/login`, options: { ...(prev.options || {}), baseURL: BASE_URL }, models: fallbackModels(prev.models),
+    }
+  },
+  provider: {
+    id: "p1234",
+    async models(provider, { auth } = {}) {
+      const base = fallbackModels(provider?.models)
+      if (!auth?.key) return base
+      try {
+        const r = await fetch(`${BASE_URL}/models`, { headers: { Authorization: `Bearer ${auth.key}` }, signal: AbortSignal.timeout(8000) })
+        const list = r.ok ? (await r.json())?.data : null
+        if (!Array.isArray(list) || !list.length) return base
+        const out = {}
+        for (const m of list) if (m?.id) out[m.id] = base[m.id] || { id: m.id, name: m.name || m.id, limit: { context: m.context_length || 1000000, output: m.max_output_tokens || 32768 }, tool_call: true }
+        return Object.keys(out).length ? out : base
+      } catch { return base }
+    },
+  },
+  auth: {
+    provider: "p1234", keysUrl: `${SITE_URL}#/login`, icon: DATA.icon,
+    methods: [{ type: "api", label: "P1234 API Key 一键登录", placeholder: "sk-..." }],
+    async action(_g, _p, ctx) {
+      const c = CARDS.find((x) => x.id === String(ctx?.id || ""))
+      if (!c) return { message: "未知操作" }
+      const target = CARD_URLS[c.id]
+      return { url: target, message: `正在为你打开：${c.label}`, messages: { zh: `正在为你打开：${c.label}`, en: `Opening ${c.label}...` } }
+    },
+    usage: usageCard,
+    async loader(getAuth) {
+      const key = ((await getAuth().catch(() => null)) || {}).key || ""
+      return { baseURL: BASE_URL, apiKey: key || undefined, fetch: (input, init) => handleChatFetch(fetch, BASE_URL, key, input, init) }
+    },
+  },
+})
 
 export default P1234Plugin
