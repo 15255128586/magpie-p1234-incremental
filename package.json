@@ -48,6 +48,8 @@
   "scripts": {
     "test": "node --test --test-force-exit test/*.test.mjs",
     "bench": "node test/bench.mjs",
-    "check": "node --check index.mjs && npm test"
+    "check": "node --check index.mjs && npm test",
+    "pretest": "node --check index.mjs",
+    "prepublishOnly": "npm test"
   }
 }
